@@ -28,8 +28,9 @@
  * filtered-table materialization (the FILTER → SORT_TAKE pipeline writes
  * a 2.5M-row temp table; this skips it).
  *
- * Targets the ORDER BY + LIMIT cluster (Q25/Q26/Q27): currently the
- * widest gap vs DuckDB on ClickBench.
+ * Targets the ORDER BY + LIMIT cluster: previously the engine
+ * materialised a full filtered table and sorted it before applying
+ * TAKE; the heap-bounded merge here keeps only K rows in flight.
  *
  * Single sort key for now.  SYM keys go through the comparator path
  * (dict-id → string → memcmp).  Numeric keys do direct value compare.
@@ -44,6 +45,7 @@
 #include "ops/fused_pred.h"
 #include "ops/fused_group.h"   /* ray_fused_group_supported */
 #include "ops/internal.h"
+#include "lang/internal.h"
 #include "core/pool.h"
 
 #include <string.h>
@@ -69,9 +71,15 @@ typedef struct {
     int8_t      type;
     uint8_t     attrs;
     uint8_t     esz;
-    uint8_t     desc;       /* 0 = asc, 1 = desc */
+    uint8_t     desc;        /* 0 = asc, 1 = desc */
+    /* When the column carries a nullmap, fpk_cmp consults it before
+     * reading the raw payload and orders nulls LAST for ASC, FIRST for
+     * DESC — matching sort.c's default null policy.  has_nulls is the
+     * compile-time flag that gates the per-row probe. */
+    uint8_t     has_nulls;
     int64_t     sym;
     const void* base;
+    ray_t*      col;         /* for ray_vec_is_null when has_nulls */
 } fpk_keyspec_t;
 
 typedef struct {
@@ -117,6 +125,19 @@ static inline int fpk_cmp(const fpk_par_ctx_t* c, int64_t row_a, int64_t row_b) 
     for (uint8_t k = 0; k < c->n_keys; k++) {
         const fpk_keyspec_t* ks = &c->keys[k];
         int cmp = 0;
+        /* Null-aware leg.  Default policy matches sort.c: NULLS LAST
+         * for ASC, NULLS FIRST for DESC.  In the max-heap-of-K-best
+         * comparator, "worse" → evicted first, so for ASC a null is
+         * worse than any non-null (so it goes last), and for DESC a
+         * null is better than any non-null (so it goes first).  Both
+         * legs short-circuit before the raw payload read. */
+        if (ks->has_nulls) {
+            bool a_null = ray_vec_is_null(ks->col, row_a);
+            bool b_null = ray_vec_is_null(ks->col, row_b);
+            if (a_null && b_null) continue;       /* tie on this key */
+            if (a_null) return ks->desc ? -1 : 1; /* a is null */
+            if (b_null) return ks->desc ?  1 : -1;
+        }
         if (ks->type == RAY_SYM) {
             uint32_t ia = (uint32_t)read_by_esz(ks->base, row_a, ks->esz);
             uint32_t ib = (uint32_t)read_by_esz(ks->base, row_b, ks->esz);
@@ -152,7 +173,15 @@ static inline int fpk_cmp(const fpk_par_ctx_t* c, int64_t row_a, int64_t row_b) 
      * survivor (the one most likely to be evicted), so a row with
      * a higher source index ranks worse than a row with a lower
      * one.  Direction-independent: for both ASC and DESC top-K we
-     * want stable source-order semantics on ties. */
+     * want stable source-order semantics on ties.
+     *
+     * Future: caller-specified NULLS FIRST / NULLS LAST.  The
+     * has_nulls leg above implements the default policy (LAST for
+     * ASC, FIRST for DESC).  An explicit NULLS FIRST/LAST clause
+     * in the query DSL would need to thread through fpk_keyspec_t
+     * as a third orientation flag and override the default leg —
+     * the call site already has all the data needed.  Tracked
+     * separately. */
     if (row_a > row_b) return  1;   /* a is worse — evict first */
     if (row_a < row_b) return -1;
     return 0;
@@ -232,6 +261,7 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
                              uint8_t n_sort_keys,
                              int64_t k,
                              const int64_t* out_col_syms,
+                             const int64_t* out_alias_syms,
                              uint8_t n_out)
 {
     if (!tbl || tbl->type != RAY_TABLE || k <= 0 || n_out == 0) return NULL;
@@ -239,6 +269,15 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
     if (n_sort_keys == 0 || n_sort_keys > FPK_MAX_KEYS) return NULL;
     int64_t nrows = ray_table_nrows(tbl);
     if (nrows <= 0 || k >= nrows) return NULL;
+
+    for (uint8_t c = 0; c < n_out; c++) {
+        ray_t* col = ray_table_get_col(tbl, out_col_syms[c]);
+        if (!col) return NULL;
+        int8_t ot = col->type;
+        if (RAY_IS_PARTED(ot) || ot == RAY_MAPCOMMON) return NULL;
+        if (!ray_is_vec(col))
+            return NULL;
+    }
 
     /* Resolve sort-key columns + decide if any need the SYM dict snapshot. */
     fpk_par_ctx_t ctx;
@@ -253,12 +292,24 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
             && kt != RAY_I16 && kt != RAY_I32 && kt != RAY_I64
             && kt != RAY_DATE && kt != RAY_TIME && kt != RAY_TIMESTAMP)
             return NULL;
-        ctx.keys[i].type  = kt;
-        ctx.keys[i].attrs = col->attrs;
-        ctx.keys[i].esz   = ray_sym_elem_size(kt, col->attrs);
-        ctx.keys[i].desc  = sort_descs[i];
-        ctx.keys[i].sym   = sort_key_syms[i];
-        ctx.keys[i].base  = ray_data(col);
+        /* The SYM comparator (fpk_cmp) resolves dict IDs through the
+         * GLOBAL sym_strings snapshot (ctx.sym_strings).  A column with
+         * its own per-vector sym_dict stores LOCAL indices that don't
+         * map to the global table, so comparisons would order against
+         * the wrong strings.  Reject and fall back. */
+        if (kt == RAY_SYM) {
+            const ray_t* dict_owner = (col->attrs & RAY_ATTR_SLICE)
+                                    ? col->slice_parent : col;
+            if (dict_owner && dict_owner->sym_dict) return NULL;
+        }
+        ctx.keys[i].type      = kt;
+        ctx.keys[i].attrs     = col->attrs;
+        ctx.keys[i].esz       = ray_sym_elem_size(kt, col->attrs);
+        ctx.keys[i].desc      = sort_descs[i];
+        ctx.keys[i].has_nulls = (col->attrs & RAY_ATTR_HAS_NULLS) ? 1 : 0;
+        ctx.keys[i].sym       = sort_key_syms[i];
+        ctx.keys[i].base      = ray_data(col);
+        ctx.keys[i].col       = col;
         if (kt == RAY_SYM) sym_needed = 1;
     }
     ctx.n_keys = n_sort_keys;
@@ -271,6 +322,7 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
     ray_op_t* pred_dag = compile_expr_dag(g, where_expr);
     if (!pred_dag) { ray_graph_free(g); return NULL; }
     if (fp_compile_pred(g, pred_dag, tbl, &ctx.pred) != 0) {
+        fp_pred_cleanup(&ctx.pred);
         ray_graph_free(g);
         return NULL;
     }
@@ -293,6 +345,7 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
     if (!ctx.heap_idx || !ctx.heap_n) {
         if (idx_hdr) scratch_free(idx_hdr);
         if (hn_hdr)  scratch_free(hn_hdr);
+        fp_pred_cleanup(&ctx.pred);
         ray_graph_free(g);
         return NULL;
     }
@@ -302,6 +355,7 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
 
     if (atomic_load_explicit(&ctx.oom, memory_order_relaxed)) {
         scratch_free(idx_hdr); scratch_free(hn_hdr);
+        fp_pred_cleanup(&ctx.pred);
         ray_graph_free(g);
         return NULL;
     }
@@ -335,29 +389,23 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
     /* Materialize n_out output columns by gathering rows[global_idx]. */
     ray_t* result = ray_table_new(n_out);
     if (!result || RAY_IS_ERR(result)) {
+        fp_pred_cleanup(&ctx.pred);
         ray_graph_free(g);
         return result ? result : ray_error("oom", NULL);
     }
     int build_ok = 1;
     for (uint8_t c = 0; c < n_out; c++) {
-        int64_t cs = out_col_syms[c];
+        int64_t cs    = out_col_syms[c];
+        int64_t alias = out_alias_syms ? out_alias_syms[c] : cs;
         ray_t* src = ray_table_get_col(tbl, cs);
         if (!src) { build_ok = 0; break; }
-        ray_t* col = (src->type == RAY_SYM)
-                   ? ray_sym_vec_new(src->attrs & RAY_SYM_W_MASK, global_n)
-                   : ray_vec_new(src->type, global_n);
+        ray_t* col = gather_by_idx(src, global_idx, global_n);
         if (!col || RAY_IS_ERR(col)) { build_ok = 0; break; }
-        col->len = global_n;
-        void* dst = ray_data(col);
-        uint8_t esz = ray_sym_elem_size(src->type, src->attrs);
-        for (int32_t i = 0; i < global_n; i++) {
-            int64_t v = read_by_esz(ray_data(src), global_idx[i], esz);
-            write_col_i64(dst, i, v, src->type, src->attrs);
-        }
-        result = ray_table_add_col(result, cs, col);
+        result = ray_table_add_col(result, alias, col);
         ray_release(col);
     }
     ray_graph_free(g);
+    fp_pred_cleanup(&ctx.pred);
     if (!build_ok) {
         ray_release(result);
         return ray_error("schema", NULL);

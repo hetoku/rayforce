@@ -915,6 +915,37 @@ static test_result_t test_eval_count_table(void) {
     PASS();
 }
 
+/* ---- Test: count filtered table ---- */
+static test_result_t test_eval_count_select_where(void) {
+    ray_t* result = ray_eval_str(
+        "(do (set t (table ['a 'b] (list [1 2 3 4] [10 20 30 40]))) "
+        "(count (select {from: t where: (> a 2)})))");
+    TEST_ASSERT_NOT_NULL(result);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
+    TEST_ASSERT_EQ_I(result->type, -RAY_I64);
+    TEST_ASSERT_EQ_I(result->i64, 2);
+    ray_release(result);
+
+    result = ray_eval_str(
+        "(do (set t (table ['a 'b] (list [1 2 3 4] [10 20 30 40]))) "
+        "(count (select {from: t where: (!= a 2)})))");
+    TEST_ASSERT_NOT_NULL(result);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
+    TEST_ASSERT_EQ_I(result->type, -RAY_I64);
+    TEST_ASSERT_EQ_I(result->i64, 3);
+    ray_release(result);
+
+    result = ray_eval_str(
+        "(do (set t (table ['a 'b] (list [1 2 3 4] [10 20 30 40]))) "
+        "(count (select {from: t where: (<= 3 a)})))");
+    TEST_ASSERT_NOT_NULL(result);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(result));
+    TEST_ASSERT_EQ_I(result->type, -RAY_I64);
+    TEST_ASSERT_EQ_I(result->i64, 2);
+    ray_release(result);
+    PASS();
+}
+
 /* ---- Test: select all ---- */
 static test_result_t test_eval_select_all(void) {
     ray_t* result = ray_eval_str(
@@ -1140,6 +1171,27 @@ static test_result_t test_eval_select_named_lambda(void) {
     TEST_ASSERT_EQ_I(md[0], 11);
     TEST_ASSERT_EQ_I(md[1], 21);
     TEST_ASSERT_EQ_I(md[2], 31);
+    ray_release(r);
+    PASS();
+}
+
+static test_result_t test_eval_select_recursive_self_lambda(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set fib (fn [x] (if (< x 2) 1 (+ (self (- x 1)) (self (- x 2)))))) "
+        "    (set t (table [n] (list (til 6)))) "
+        "    (select {from: t m: (fib n)}))");
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_t* m = ray_table_get_col(r, ray_sym_intern("m", 1));
+    TEST_ASSERT_NOT_NULL(m);
+    TEST_ASSERT_EQ_I(m->type, RAY_I64);
+    int64_t* md = (int64_t*)ray_data(m);
+    TEST_ASSERT_EQ_I(md[0], 1);
+    TEST_ASSERT_EQ_I(md[1], 1);
+    TEST_ASSERT_EQ_I(md[2], 2);
+    TEST_ASSERT_EQ_I(md[3], 3);
+    TEST_ASSERT_EQ_I(md[4], 5);
+    TEST_ASSERT_EQ_I(md[5], 8);
     ray_release(r);
     PASS();
 }
@@ -6589,6 +6641,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/at_table", test_eval_at_table, lang_setup, lang_teardown },
     { "lang/eval/key_table", test_eval_key_table, lang_setup, lang_teardown },
     { "lang/eval/count_table", test_eval_count_table, lang_setup, lang_teardown },
+    { "lang/eval/count_select_where", test_eval_count_select_where, lang_setup, lang_teardown },
     { "lang/eval/select_all", test_eval_select_all, lang_setup, lang_teardown },
     { "lang/eval/select_where", test_eval_select_where, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_sym", test_eval_select_where_in_sym, lang_setup, lang_teardown },
@@ -6600,6 +6653,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/select_where_eq_null_literal", test_eval_select_where_eq_null_literal, lang_setup, lang_teardown },
     { "lang/eval/pivot_multi_index", test_eval_pivot_multi_index, lang_setup, lang_teardown },
     { "lang/eval/select_named_lambda", test_eval_select_named_lambda, lang_setup, lang_teardown },
+    { "lang/eval/select_recursive_self_lambda", test_eval_select_recursive_self_lambda, lang_setup, lang_teardown },
     { "lang/eval/select_global_scalar", test_eval_select_global_scalar, lang_setup, lang_teardown },
     { "lang/eval/select_lambda_nonagg", test_eval_select_lambda_nonagg, lang_setup, lang_teardown },
     { "lang/eval/select_lambda_where", test_eval_select_lambda_where, lang_setup, lang_teardown },

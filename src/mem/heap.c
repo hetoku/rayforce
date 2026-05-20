@@ -936,6 +936,12 @@ void ray_free(ray_t* v) {
         if (v->type > 0 && v->type < RAY_TYPE_COUNT) {
             uint8_t esz = ray_sym_elem_size(v->type, v->attrs);
             size_t data_size = 32 + (size_t)v->len * esz;
+            if (v->type == RAY_STR) {
+                size_t pool_len = 0;
+                if (v->str_pool && !RAY_IS_ERR(v->str_pool) && v->str_pool->len > 0)
+                    pool_len = (size_t)v->str_pool->len;
+                data_size += 32 + pool_len;
+            }
             if (v->attrs & RAY_ATTR_NULLMAP_EXT)
                 data_size += ((size_t)v->len + 7) / 8;
             size_t mapped_size = (data_size + 4095) & ~(size_t)4095;
@@ -1180,9 +1186,21 @@ void ray_heap_init(void) {
     ray_tl_heap = h;
 }
 
+/* Forward decl — released before this heap's pools are munmap'd so a
+ * stale thread-local trace doesn't survive the destroy and crash a
+ * subsequent ray_eval_str → ray_clear_error_trace call when the next
+ * heap takes over.  Lives in src/lang/eval.c. */
+extern void ray_clear_error_trace(void);
+
 void ray_heap_destroy(void) {
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
+
+    /* Drop any thread-local refs into THIS heap's memory before we
+     * unmap its pools.  Ordering matters: release while the backing
+     * memory is still mapped; once the for-loop below munmap's the
+     * pools, dereferencing g_error_trace becomes UB. */
+    ray_clear_error_trace();
 
     uint16_t saved_id = h->id;
 
@@ -1413,6 +1431,25 @@ void ray_heap_gc(void) {
                 }
                 gh->pools[p] = gh->pools[--gh->pool_count];
                 /* Don't increment p — check swapped entry */
+            }
+        }
+
+        /* Phase 5: Release physical pages from free blocks in every
+         * idle heap.  Phase 2 may have returned blocks to worker-owned
+         * freelists; releasing only the caller heap leaves those worker
+         * pages resident across large query repetitions. */
+        for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
+            ray_heap_t* gh = ray_heap_registry[hid];
+            if (!gh) continue;
+            for (int i = 13; i < RAY_HEAP_FL_SIZE; i++) {
+                ray_fl_head_t* head = &gh->freelist[i];
+                ray_t* blk = head->fl_next;
+                while (blk != (ray_t*)head) {
+                    size_t bsize = BSIZEOF(i);
+                    if (bsize > 4096)
+                        ray_vm_release((char*)blk + 4096, bsize - 4096);
+                    blk = blk->fl_next;
+                }
             }
         }
     }

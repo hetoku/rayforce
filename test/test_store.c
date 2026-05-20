@@ -369,8 +369,10 @@ static test_result_t test_splay_str_column_roundtrip(void) {
     TEST_ASSERT_NOT_NULL(loaded_ids);
     TEST_ASSERT_NOT_NULL(loaded_names);
     TEST_ASSERT_EQ_U(loaded_ids->mmod, 1);
-    TEST_ASSERT_EQ_U(loaded_names->mmod, 0);
+    TEST_ASSERT_EQ_U(loaded_names->mmod, 1);
     TEST_ASSERT_EQ_I(loaded_names->type, RAY_STR);
+    TEST_ASSERT_NOT_NULL(loaded_names->str_pool);
+    TEST_ASSERT_EQ_U(loaded_names->str_pool->mmod, 2);
     TEST_ASSERT_TRUE(loaded_names->attrs & RAY_ATTR_HAS_NULLS);
     TEST_ASSERT_TRUE(ray_vec_is_null(loaded_names, 2));
 
@@ -392,12 +394,9 @@ static test_result_t test_splay_str_column_roundtrip(void) {
 }
 
 /* ---- test_splay_short_strv_roundtrip ----------------------------------
- * Regression: 0-row STRV columns serialize to 14 bytes and 1-row STRV
- * columns with content < 10 bytes serialize under 32 bytes total.  The
- * splay reader uses ray_col_mmap which falls through col_validate_mapped;
- * before the magic-aware fix, mapped_size < 32 returned "corrupt" and
- * the splay loader's "nyi" fallback to ray_col_load never fired,
- * making short STRV tables unreadable via ray_read_splayed.
+ * Regression: short string columns must remain readable through
+ * ray_read_splayed.  Older files used STRV and could be smaller than the
+ * raw header; newer files use the raw RAY_STR layout and mmap directly.
  * ---------------------------------------------------------------------- */
 
 static test_result_t test_splay_short_strv_roundtrip(void) {
@@ -1394,7 +1393,7 @@ static test_result_t test_splay_load_with_sym(void) {
     /* Reset sym table, then load via ray_splay_load with sym_path */
     ray_sym_destroy();
     (void)ray_sym_init();
-    TEST_ASSERT_EQ_U(ray_sym_count(), 0);
+    TEST_ASSERT_EQ_U(ray_sym_count(), 1);  /* "" reserved */
 
     ray_t* loaded = ray_splay_load(TMP_SPLAY_SYM_DIR, TMP_SYM_PATH);
     TEST_ASSERT_NOT_NULL(loaded);
@@ -1441,7 +1440,7 @@ static test_result_t test_splay_load_sym_missing_corrupt(void) {
     /* Reset sym table — simulate loading without sym */
     ray_sym_destroy();
     (void)ray_sym_init();
-    TEST_ASSERT_EQ_U(ray_sym_count(), 0);
+    TEST_ASSERT_EQ_U(ray_sym_count(), 1);  /* "" reserved */
 
     /* Load with NULL sym_path — should fail because RAY_SYM column exists
      * but sym table is empty. Note: col.c bounds check catches this first
@@ -2012,6 +2011,9 @@ static test_result_t test_serde_table_roundtrip(void) {
 
     ray_t* w = ray_ser(tbl);
     TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+    uint8_t* wire = (uint8_t*)ray_data(w);
+    TEST_ASSERT_EQ_I((int8_t)wire[sizeof(ray_ipc_header_t)], RAY_TABLE);
+    TEST_ASSERT_EQ_I((int8_t)wire[sizeof(ray_ipc_header_t) + 2], RAY_SYM);
 
     ray_t* b = ray_de(w);
     TEST_ASSERT_NOT_NULL(b); TEST_ASSERT_FALSE(RAY_IS_ERR(b));
@@ -2226,22 +2228,28 @@ static test_result_t test_serde_vec_null_bitmaps(void) {
         TEST_ASSERT_TRUE(ray_vec_is_null(b, 2));
         ray_release(b); ray_release(w); ray_release(v);
     }
-    /* SYM vector with null bitmap */
+    /* SYM vector: null state is represented by sym 0 (the empty
+     * string), not a nullmap.  This stanza verifies the round-trip
+     * preserves the values intact — there is no HAS_NULLS attribute
+     * to assert on. */
     {
-        int64_t id1 = ray_sym_intern("p", 1);
-        int64_t id2 = ray_sym_intern("q", 1);
+        int64_t id_empty = 0;  /* reserved by ray_sym_init */
+        int64_t id_q     = ray_sym_intern("q", 1);
         ray_t* v = ray_vec_new(RAY_SYM, 2);
         v->len = 2;
         int64_t* ids = (int64_t*)ray_data(v);
-        ids[0] = id1; ids[1] = id2;
-        ray_vec_set_null(v, 0, true);
+        ids[0] = id_empty;  /* "missing" represented as sym 0 */
+        ids[1] = id_q;
 
         ray_t* w = ray_ser(v);
         TEST_ASSERT_NOT_NULL(w); TEST_ASSERT_FALSE(RAY_IS_ERR(w));
         ray_t* b = ray_de(w);
         TEST_ASSERT_NOT_NULL(b); TEST_ASSERT_FALSE(RAY_IS_ERR(b));
         TEST_ASSERT_EQ_I(b->type, RAY_SYM);
-        TEST_ASSERT_TRUE(b->attrs & RAY_ATTR_HAS_NULLS);
+        TEST_ASSERT_FALSE(b->attrs & RAY_ATTR_HAS_NULLS);
+        const int64_t* rids = (const int64_t*)ray_data(b);
+        TEST_ASSERT_EQ_I(rids[0], 0);
+        TEST_ASSERT_EQ_I(rids[1], id_q);
         ray_release(b); ray_release(w); ray_release(v);
     }
     PASS();
@@ -4081,4 +4089,3 @@ const test_entry_t store_entries[] = {
     { "store/ipc/handshake_version_mismatch", test_ipc_handshake_version_mismatch, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };
-
