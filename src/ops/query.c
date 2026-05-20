@@ -5577,6 +5577,12 @@ by_dict_done:
                 g = ray_graph_new(tbl);
                 if (!g) { ray_release(tbl); return ray_error("oom", NULL); }
                 root = ray_const_table(g, tbl);
+                /* The filter has been materialised into `tbl`.  Clear
+                 * where_expr so downstream group branches don't re-run it
+                 * — a redundant re-exec whose extra retain on the already-
+                 * filtered table is dropped by the `filtered_tbl != tbl`
+                 * cleanup guard, leaking the whole compacted table. */
+                where_expr = NULL;
             }
         }
 
