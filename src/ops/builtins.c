@@ -712,6 +712,30 @@ ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n) {
     return out;
 }
 
+/* Deep-materialise: execute any lazy DAG and recurse into list elements
+ * so nested lazy aggregates are realised too.  Consumes one owned ref,
+ * returns one owned ref to the concrete result. */
+static ray_t* force_value(ray_t* v) {
+    if (!v || RAY_IS_ERR(v)) return v;
+    if (ray_is_lazy(v)) return ray_lazy_materialize(v);
+    if (v->type == RAY_LIST) {
+        ray_t** e = (ray_t**)ray_data(v);
+        for (int64_t i = 0; i < v->len; i++)
+            e[i] = force_value(e[i]);
+    }
+    return v;
+}
+
+/* (force x) — execute any lazy computation in `x` (recursively, including
+ * nested list elements) and return the concrete result.  `(do (force q)
+ * null)` runs a query for timing/effect without materialising it for
+ * display — used by the ClickBench harness. */
+ray_t* ray_force_fn(ray_t* v) {
+    if (!v || RAY_IS_ERR(v)) return v;
+    ray_retain(v);
+    return force_value(v);
+}
+
 /* (write-csv table path) — write table to CSV file */
 ray_t* ray_write_csv_fn(ray_t** args, int64_t n) {
     if (n < 2) return ray_error("domain", NULL);
