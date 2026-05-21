@@ -5603,6 +5603,19 @@ ht_path:;
                             const T0* d0 = (const T0*)key_data[0];              \
                             const T1* d1 = (const T1*)key_data[1];              \
                             for (int64_t r = 0; r < n_scan; r++) {              \
+                                if (r + 32 < n_scan) {                          \
+                                    uint64_t hp = ray_hash_combine(             \
+                                        ray_hash_i64((int64_t)d0[r + 32]),      \
+                                        ray_hash_i64((int64_t)d1[r + 32]));      \
+                                    uint32_t sp = (uint32_t)(hp & mask);        \
+                                    __builtin_prefetch(&cc[sp], 1, 1);          \
+                                    __builtin_prefetch(key_is_i32[0]            \
+                                        ? (void*)&ck32[0][sp]                   \
+                                        : (void*)&ck64[0][sp], 1, 1);           \
+                                    __builtin_prefetch(key_is_i32[1]            \
+                                        ? (void*)&ck32[1][sp]                   \
+                                        : (void*)&ck64[1][sp], 1, 1);           \
+                                }                                                \
                                 int64_t v0 = (int64_t)d0[r];                    \
                                 int64_t v1 = (int64_t)d1[r];                    \
                                 uint64_t h = ray_hash_combine(ray_hash_i64(v0), \
